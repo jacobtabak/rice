@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Rice</title>
+<style>
+  :root {
+    --bg: #2c1611;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); }
+  body { cursor: crosshair; }
+  canvas { display: block; }
+
+  .hint {
+    position: fixed;
+    left: 50%;
+    bottom: 26px;
+    transform: translateX(-50%);
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #c79a86;
+    opacity: 0.0;
+    pointer-events: none;
+    text-shadow: 0 1px 6px rgba(0,0,0,0.6);
+    transition: opacity 0.8s ease;
+    animation: fadeHint 1.2s ease 0.4s forwards;
+  }
+  @keyframes fadeHint { to { opacity: 0.55; } }
+
+  .title {
+    position: fixed;
+    top: 24px;
+    left: 28px;
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 12px;
+    letter-spacing: 0.4em;
+    text-transform: uppercase;
+    color: #b5876f;
+    opacity: 0.45;
+    pointer-events: none;
+    text-shadow: 0 1px 6px rgba(0,0,0,0.6);
+  }
+</style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="title">rice</div>
+  <div class="hint">drag through the grains</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  // ----- tunables -----
+  const GAP = 42;          // spacing between cluster centers
+  const CLUSTER_R = 11;    // radius of each 4-grain diamond cluster
+  const GRAIN_LEN = 7.5;   // half-length of a grain (long axis)
+  const GRAIN_W = 2.6;     // half-width of a grain (short axis)
+  const FRICTION = 0.9;    // grains glide, then rest where they land
+  const REST = 0.04;       // below this speed a grain stops dead
+  const MOUSE_R = 90;      // how wide the gesture disturbs grains
+  const PUSH = 0.85;       // fraction of the hand's motion transferred to a grain
+  const PLOW = 0.28;       // sideways shove so grains slide out of the path
+  const ANG_EASE = 0.12;   // how fast a moving grain aligns to its travel
+  const ANG_DAMP = 0.8;
+
+  let grains = [];
+  let W = 0, H = 0, dpr = 1;
+
+  // pointer state
+  const pointer = { x: -9999, y: -9999, px: -9999, py: -9999, active: false, vx: 0, vy: 0 };
+
+  function build() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    grains = [];
+
+    // Render the name to an offscreen canvas, then scatter a rice grain at
+    // every sampled pixel the letters cover. Grain spacing (STEP) controls
+    // how densely the text is packed.
+    const STEP = 7;
+    const LINES = ['RON', 'MARINELLI'];
+    const off = document.createElement('canvas');
+    off.width = W;
+    off.height = H;
+    const o = off.getContext('2d');
+    o.fillStyle = '#fff';
+    o.textAlign = 'center';
+    o.textBaseline = 'middle';
+
+    const font = (px) => `800 ${px}px "Arial Black", "Helvetica Neue", Arial, sans-serif`;
+
+    // size the type to fit both width and height of the viewport
+    let fontSize = 400;
+    o.font = font(fontSize);
+    let widest = Math.max(...LINES.map((l) => o.measureText(l).width));
+    const byWidth = (W * 0.86) / widest * fontSize;
+    const byHeight = (H * 0.72) / (LINES.length * 1.08) / 1.0;
+    fontSize = Math.min(byWidth, byHeight);
+    o.font = font(fontSize);
+
+    const lineH = fontSize * 1.08;
+    const startY = H / 2 - (lineH * (LINES.length - 1)) / 2;
+    LINES.forEach((line, i) => o.fillText(line, W / 2, startY + i * lineH));
+
+    const data = o.getImageData(0, 0, W, H).data;
+    for (let y = 0; y < H; y += STEP) {
+      for (let x = 0; x < W; x += STEP) {
+        if (data[(y * W + x) * 4 + 3] > 128) {
+          grains.push({
+            x: x + (Math.random() - 0.5) * STEP,
+            y: y + (Math.random() - 0.5) * STEP,
+            vx: 0, vy: 0,
+            ang: Math.random() * Math.PI, // scattered grain orientations
+            av: 0,
+            shade: 0.78 + Math.random() * 0.34,
+          });
+        }
+      }
+    }
+  }
+
+  function tick() {
+    // pointer velocity (used to fling grains when dragging fast)
+    pointer.vx = pointer.x - pointer.px;
+    pointer.vy = pointer.y - pointer.py;
+    pointer.px = pointer.x;
+    pointer.py = pointer.y;
+
+    ctx.fillStyle = '#2c1611';
+    ctx.fillRect(0, 0, W, H);
+
+    const mr2 = MOUSE_R * MOUSE_R;
+    const dragSpeed = Math.hypot(pointer.vx, pointer.vy);
+    // the gesture only acts while the hand is actually moving; a still
+    // cursor exerts no force, so hovering never disturbs (or jitters) grains
+    const gesturing = pointer.active && dragSpeed > 0.15;
+    const dragDirX = gesturing ? pointer.vx / dragSpeed : 0;
+    const dragDirY = gesturing ? pointer.vy / dragSpeed : 0;
+
+    // baked grain color (no per-frame brightening -> no shimmer)
+    const HUE = [104, 73, 57];
+
+    for (let k = 0; k < grains.length; k++) {
+      const g = grains[k];
+
+      if (gesturing) {
+        const dx = g.x - pointer.x;
+        const dy = g.y - pointer.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < mr2) {
+          const d = Math.sqrt(d2) || 0.0001;
+          // smooth falloff (eased), strongest at the cursor, zero at the edge
+          let falloff = 1 - d / MOUSE_R;
+          falloff *= falloff;
+          // 1) carry the grain along with the hand's motion (raking)
+          g.vx += pointer.vx * PUSH * falloff;
+          g.vy += pointer.vy * PUSH * falloff;
+          // 2) plow: shove grains radially out of the hand's path so they
+          //    part around the cursor instead of clumping onto it
+          const plow = dragSpeed * PLOW * falloff;
+          g.vx += (dx / d) * plow;
+          g.vy += (dy / d) * plow;
+          // a little tumble, scaled by how hard they were hit
+          g.av += (Math.random() - 0.5) * falloff * dragSpeed * 0.012;
+        }
+      }
+
+      // friction: grains glide and settle wherever they come to rest.
+      // there is no home position — displacement is permanent.
+      g.vx *= FRICTION;
+      g.vy *= FRICTION;
+      const speed = Math.hypot(g.vx, g.vy);
+      if (speed < REST) { g.vx = 0; g.vy = 0; }
+      g.x += g.vx;
+      g.y += g.vy;
+
+      // a moving grain eases its long axis toward its direction of travel
+      // (rice slides lengthwise); a resting grain keeps whatever angle it has
+      if (speed > 0.25) {
+        let diff = Math.atan2(g.vy, g.vx) - g.ang;
+        // grain is symmetric, so align modulo PI (never flip a full 180)
+        while (diff > Math.PI / 2) diff -= Math.PI;
+        while (diff < -Math.PI / 2) diff += Math.PI;
+        g.av += diff * ANG_EASE;
+      }
+      g.av *= ANG_DAMP;
+      g.ang += g.av;
+
+      const s = g.shade;
+      ctx.save();
+      ctx.translate(g.x, g.y);
+      ctx.rotate(g.ang);
+      ctx.fillStyle = `rgb(${Math.round(HUE[0] * s)},${Math.round(HUE[1] * s)},${Math.round(HUE[2] * s)})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, GRAIN_LEN, GRAIN_W, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  // ----- pointer events -----
+  function setPointer(e) {
+    const t = e.touches ? e.touches[0] : e;
+    if (!pointer.active) {
+      // just (re)entered: sync history so the first frame's velocity is 0
+      pointer.px = t.clientX;
+      pointer.py = t.clientY;
+    }
+    pointer.x = t.clientX;
+    pointer.y = t.clientY;
+    pointer.active = true;
+  }
+  window.addEventListener('pointermove', setPointer, { passive: true });
+  window.addEventListener('pointerdown', (e) => { setPointer(e); });
+  window.addEventListener('pointerleave', () => {
+    pointer.active = false;
+    pointer.x = pointer.y = -9999;
+  });
+  window.addEventListener('touchmove', (e) => { e.preventDefault(); setPointer(e); }, { passive: false });
+
+  window.addEventListener('resize', build);
+
+  build();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
